@@ -24,7 +24,7 @@ input=$(cat)
 jqr() { printf '%s' "$input" | jq -r "$1" 2>/dev/null; }
 
 # ---- fields from status JSON ----------------------------------------------
-model=$(jqr '.model.display_name // "Claude"')
+model=$(jqr '.model.display_name // "Claude"' | sed 's/\[1M\]//g')
 cwd=$(jqr '.workspace.current_dir // .cwd // env.PWD')
 transcript=$(jqr '.transcript_path // empty')
 effort=$(jqr '.effort.level // empty')
@@ -82,6 +82,7 @@ bcol=$(pctcol "$ctx_pct")
 in_h=$(human "$ctx_in"); out_h=$(human "$ctx_out"); lim_h=$(ctxlabel "$ctx_size")
 
 # ---- cost + durations ------------------------------------------------------
+cost_currency="$"
 cost_s=$(awk -v c="$cost_usd" 'BEGIN{printf "%.2f", c}')
 api_s=$(( api_ms / 1000 )); wall_s=$(( dur_ms / 1000 ))
 api_dur=$(fmtdur "$api_s")
@@ -170,24 +171,66 @@ fi
 today_h=$(human "${today_tok:-0}")
 today_cost_s=$(awk -v c="${today_cost:-0}" 'BEGIN{printf "%.2f", c}')
 
+# ---- session cost (per-model from transcript, overrides Claude's estimate) ---
+# Claude Code's internal cost uses Anthropic pricing — wrong for DeepSeek/3rd
+# party APIs.  We recompute from the current transcript in the model's native
+# currency: ¥ (RMB) for DeepSeek, $ (USD) for Anthropic.
+if [ -n "$transcript" ] && [ -f "$transcript" ]; then
+  if [[ "$model" == *deepseek* ]]; then
+    cost_currency="¥"
+    # DeepSeek pricing in RMB per 1M tokens (official as of 2026-05)
+    #   v4-pro:     input ¥3,  cache-hit ¥0.025, output ¥6
+    #   v4-flash:   input ¥1,  cache-hit ¥0.02,  output ¥2
+    #   cache-write = cache-miss input rate
+    DS_PRICE_RMB='def price($m):
+      if ($m|test("deepseek.*flash")) then {i:1, o:2, r:0.02,  w5:1, w1:1}
+      else                               {i:3, o:6, r:0.025, w5:3, w1:3} end;'
+    sess_cost=$(jq -rs "$DS_PRICE_RMB"'
+      [.[] | select(.message.usage != null and (.message.model | test("deepseek")))]
+      | unique_by((.message.id // "") + "|" + (.requestId // ""))
+      | map( (.message.model // "?") as $m | price($m) as $p | (.message.usage) as $u
+        | (( ($u.input_tokens // 0)*$p.i + ($u.output_tokens // 0)*$p.o
+           + ($u.cache_read_input_tokens // 0)*$p.r
+           + (($u.cache_creation.ephemeral_5m_input_tokens // $u.cache_creation_input_tokens // 0))*$p.w5
+           + (($u.cache_creation.ephemeral_1h_input_tokens // 0))*$p.w1 ) / 1e6) )
+      | add // 0' "$transcript" 2>/dev/null)
+    if [ -n "${sess_cost:-}" ] && [ "$sess_cost" != "0" ]; then
+      cost_s=$(awk -v c="$sess_cost" 'BEGIN{printf "%.2f", c}')
+    fi
+  else
+    # Anthropic / subscription mode: aggregate all models in USD
+    read -r _sess_tok sess_cost <<<"$(jq -rs "$AGG" "$transcript" 2>/dev/null)"
+    if [ -n "${sess_cost:-}" ] && [ "$sess_cost" != "0" ]; then
+      cost_s=$(awk -v c="$sess_cost" 'BEGIN{printf "%.2f", c}')
+    fi
+  fi
+fi
+
 # ---- assemble --------------------------------------------------------------
 dir=$(basename "$cwd")
 now=$(LC_TIME=C date '+%a %b %d  %H:%M:%S')
 
-l1="${BOLD}${CYAN}[${model} (${lim_h})]${RST}"
+l1="${BOLD}${CYAN}[${model}]${RST}"
 [ -n "$branch" ] && l1+=" ${sep} ${GREEN}🌿 ${branch}${RST}"
 [ -n "$effort" ] && l1+=" ${sep} ${DIM}effort:${RST} ${MAGENTA}${effort}${RST}"
 
 l2="${bcol}${bar}${RST} ${BOLD}${ctx_pct}%${RST} ${GREY}[${RST}${in_h}in+${out_h}out/${lim_h}${GREY}]${RST}"
-l2+=" ${sep} ${GREEN}\$${cost_s}${RST} ${sep} ${MAGENTA}⏱ ${api_dur}${RST} ${DIM}(active ${active_pct}%)${RST}"
+l2+=" ${sep} ${GREEN}${cost_currency}${cost_s}${RST} ${sep} ${MAGENTA}⏱ ${api_dur}${RST} ${DIM}(active ${active_pct}%)${RST}"
 
 l3="${BLUE}📁 ${dir}${RST}"
 [ -n "$gitstat" ] && l3+=" ${sep} ${gitstat}"
 
 l4="${DIM}${now}${RST}"
-[ -n "$ratestr" ] && l4+=" ${sep} ${ratestr}"
-l4+=" ${sep} ${CYAN}📊 ${today_h}${RST}"
-[ "$today_cost_s" != "0.00" ] && l4+=" ${GREEN}(~\$${today_cost_s})${RST}"
-l4+=" ${CYAN}today${RST}"
+if [ -n "$ratestr" ]; then
+  # Subscription mode: rate-limit windows + today totals
+  l4+=" ${sep} ${ratestr}"
+  l4+=" ${sep} ${CYAN}📊 ${today_h}${RST}"
+  [ "$today_cost_s" != "0.00" ] && l4+=" ${GREEN}(~\$${today_cost_s})${RST}"
+  l4+=" ${CYAN}today${RST}"
+else
+  # API / third-party mode: no rate-limit windows, show today spend
+  l4+=" ${sep} ${CYAN}📊 today ${today_h} tok${RST}"
+  [ "$today_cost_s" != "0.00" ] && l4+=" ${GREEN}(~\$${today_cost_s})${RST}"
+fi
 
 printf '%s\n%s\n%s\n%s' "$l1" "$l2" "$l3" "$l4"
